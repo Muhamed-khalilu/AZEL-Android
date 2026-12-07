@@ -1,36 +1,94 @@
-# This is a basic workflow to help you get started with Actions
+name: AZEL Android Build
 
-name: CI
-
-# Controls when the workflow will run
 on:
-  # Triggers the workflow on push or pull request events but only for the "main" branch
   push:
-    branches: [ "main" ]
   pull_request:
-    branches: [ "main" ]
-
-  # Allows you to run this workflow manually from the Actions tab
   workflow_dispatch:
 
-# A workflow run is made up of one or more jobs that can run sequentially or in parallel
+permissions:
+  contents: read
+
 jobs:
-  # This workflow contains a single job called "build"
   build:
-    # The type of runner that the job will run on
+    name: Find, extract and build AZEL
     runs-on: ubuntu-latest
-
-    # Steps represent a sequence of tasks that will be executed as part of the job
     steps:
-      # Checks-out your repository under $GITHUB_WORKSPACE, so your job can access it
-      - uses: actions/checkout@v4
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      # Runs a single command using the runners shell
-      - name: Run a one-line script
-        run: echo Hello, world!
-
-      # Runs a set of commands using the runners shell
-      - name: Run a multi-line script
+      - name: Find and extract every Azel.zip at any depth
+        id: extract
+        shell: bash
         run: |
-          echo Add other actions to build,
-          echo test, and deploy your project.
+          set -euo pipefail
+          EXTRACT_ROOT="$RUNNER_TEMP/azel-source"
+          mkdir -p "$EXTRACT_ROOT"
+          mapfile -d '' ARCHIVES < <(find "$GITHUB_WORKSPACE" -type f -iname 'Azel.zip' -not -path '*/.git/*' -print0)
+          if (( ${#ARCHIVES[@]} == 0 )); then
+            echo "::error::No file named Azel.zip was found anywhere in the repository."
+            find "$GITHUB_WORKSPACE" -maxdepth 6 -type f | sort | head -300
+            exit 1
+          fi
+          i=0
+          for archive in "${ARCHIVES[@]}"; do
+            i=$((i + 1))
+            dest="$EXTRACT_ROOT/archive-$i"
+            mkdir -p "$dest"
+            echo "Extracting $archive into $dest"
+            unzip -oq "$archive" -d "$dest"
+          done
+          echo "extract_root=$EXTRACT_ROOT" >> "$GITHUB_OUTPUT"
+
+      - name: Locate Android Gradle project
+        id: locate
+        shell: bash
+        run: |
+          set -euo pipefail
+          ROOT="${{ steps.extract.outputs.extract_root }}"
+          PROJECT=""
+          while IFS= read -r -d '' settings; do
+            candidate="$(dirname "$settings")"
+            if [[ -f "$candidate/app/build.gradle" || -f "$candidate/app/build.gradle.kts" ]]; then
+              PROJECT="$candidate"
+              break
+            fi
+          done < <(find "$ROOT" -type d \( -name .git -o -name .gradle -o -name build \) -prune -o -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
+          if [[ -z "$PROJECT" ]]; then
+            echo "::error::Azel.zip was extracted, but no Android Gradle project was found."
+            find "$ROOT" -maxdepth 8 -type f | sort | head -300
+            exit 1
+          fi
+          test -f "$PROJECT/app/src/main/AndroidManifest.xml"
+          echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
+          echo "Selected Android project: $PROJECT"
+
+      - name: Set up Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build debug APK
+        working-directory: ${{ steps.locate.outputs.project_dir }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -f ./gradlew ]]; then
+            chmod +x ./gradlew
+            ./gradlew --no-daemon clean assembleDebug
+          else
+            gradle --no-daemon clean assembleDebug
+          fi
+
+      - name: Upload APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: AZEL-debug-apk
+          path: ${{ steps.locate.outputs.project_dir }}/app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
