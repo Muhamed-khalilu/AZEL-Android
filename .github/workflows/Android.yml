@@ -16,28 +16,49 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Find and extract every Azel.zip at any depth
+      - name: Find and recursively extract Azel.zip archives
         id: extract
         shell: bash
         run: |
           set -euo pipefail
-          EXTRACT_ROOT="$RUNNER_TEMP/azel-source"
-          mkdir -p "$EXTRACT_ROOT"
-          mapfile -d '' ARCHIVES < <(find "$GITHUB_WORKSPACE" -type f -iname 'Azel.zip' -not -path '*/.git/*' -print0)
-          if (( ${#ARCHIVES[@]} == 0 )); then
+          ROOT="$RUNNER_TEMP/azel-source"
+          mkdir -p "$ROOT"
+          mapfile -d '' INITIAL < <(find "$GITHUB_WORKSPACE" -type f -iname 'Azel.zip' -not -path '*/.git/*' -print0)
+          if (( ${#INITIAL[@]} == 0 )); then
             echo "::error::No file named Azel.zip was found anywhere in the repository."
-            find "$GITHUB_WORKSPACE" -maxdepth 6 -type f | sort | head -300
+            find "$GITHUB_WORKSPACE" -maxdepth 8 -type f -print | sort | head -300
             exit 1
           fi
-          i=0
-          for archive in "${ARCHIVES[@]}"; do
-            i=$((i + 1))
-            dest="$EXTRACT_ROOT/archive-$i"
-            mkdir -p "$dest"
-            echo "Extracting $archive into $dest"
-            unzip -oq "$archive" -d "$dest"
+
+          queue="$RUNNER_TEMP/azel-archives.txt"
+          : > "$queue"
+          index=0
+          for archive in "${INITIAL[@]}"; do
+            index=$((index + 1))
+            printf '%s\n' "$archive" >> "$queue"
           done
-          echo "extract_root=$EXTRACT_ROOT" >> "$GITHUB_OUTPUT"
+
+          # Extract discovered archives. If a bundle contains another Azel.zip,
+          # enqueue it too. Limit recursion to avoid archive loops.
+          while IFS= read -r archive; do
+            [[ -f "$archive" ]] || continue
+            index=$((index + 1))
+            if (( index > 20 )); then
+              echo "::error::More than 20 Azel.zip archives found; refusing recursive extraction."
+              exit 1
+            fi
+            dest="$ROOT/archive-$index"
+            mkdir -p "$dest"
+            echo "Extracting archive: $archive"
+            unzip -oq "$archive" -d "$dest"
+            while IFS= read -r -d '' nested; do
+              printf '%s\n' "$nested" >> "$queue"
+            done < <(find "$dest" -type f -iname 'Azel.zip' -print0)
+          done < "$queue"
+
+          echo "extract_root=$ROOT" >> "$GITHUB_OUTPUT"
+          echo "Extracted tree (first 300 files):"
+          find "$ROOT" -maxdepth 10 -type f -print | sort | head -300
 
       - name: Locate Android Gradle project
         id: locate
@@ -48,17 +69,20 @@ jobs:
           PROJECT=""
           while IFS= read -r -d '' settings; do
             candidate="$(dirname "$settings")"
-            if [[ -f "$candidate/app/build.gradle" || -f "$candidate/app/build.gradle.kts" ]]; then
+            if [[ ( -f "$candidate/app/build.gradle" || -f "$candidate/app/build.gradle.kts" ) && -f "$candidate/app/src/main/AndroidManifest.xml" ]]; then
               PROJECT="$candidate"
               break
             fi
-          done < <(find "$ROOT" -type d \( -name .git -o -name .gradle -o -name build \) -prune -o -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0)
+          done < <(
+            find "$ROOT" -type d \( -name .git -o -name .gradle -o -name build \) -prune -o \
+              -type f \( -name settings.gradle -o -name settings.gradle.kts \) -print0
+          )
           if [[ -z "$PROJECT" ]]; then
-            echo "::error::Azel.zip was extracted, but no Android Gradle project was found."
-            find "$ROOT" -maxdepth 8 -type f | sort | head -300
+            echo "::error::Azel.zip archives were extracted, but no valid Android Gradle project was found."
+            echo "Expected settings.gradle(.kts), app/build.gradle(.kts), and app/src/main/AndroidManifest.xml."
+            find "$ROOT" -maxdepth 12 -type f -print | sort | head -400
             exit 1
           fi
-          test -f "$PROJECT/app/src/main/AndroidManifest.xml"
           echo "project_dir=$PROJECT" >> "$GITHUB_OUTPUT"
           echo "Selected Android project: $PROJECT"
 
